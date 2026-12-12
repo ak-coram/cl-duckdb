@@ -18,8 +18,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lisp: [sbcl-bin, ccl-bin/1.13, ecl/26.5.5]
-        duckdb: [v2.0-cyanoptera]
+        lisp: [sbcl-bin, ccl-bin/1.14, ecl/26.5.5]
+        duckdb: [main]
         os: [ubuntu-latest, windows-latest, macos-latest, macos-15-intel]
         quicklisp-dist:
           - ultralisp
@@ -27,16 +27,14 @@ jobs:
         exclude:
           - lisp: sbcl-bin
             cffi: static
-          - lisp: ccl-bin/1.13
+          - lisp: ccl-bin/1.14
             cffi: static
           - os: windows-latest
-            lisp: ccl-bin/1.13
+            lisp: ccl-bin/1.14
           - os: windows-latest
             lisp: ecl/26.5.5
-          - os: macos-latest
-            lisp: ccl-bin/1.13
           - os: macos-15-intel
-            lisp: ccl-bin/1.13
+            lisp: ccl-bin/1.14
     env:
       LISP: ${{ matrix.lisp }}
     steps:
@@ -44,6 +42,9 @@ jobs:
 
       - name: Setup Lisp
         uses: 40ants/setup-lisp@v4
+        env:
+          # Roswell added the native darm64cl launcher after its 26.10.119 release.
+          ROSWELL_BRANCH: ${{ matrix.os == 'macos-latest' && startsWith(matrix.lisp, 'ccl-bin/') && '6693cc70f469d0b76056963037f5a6582dccbafd' || 'release' }}
         with:
           cache: true
 

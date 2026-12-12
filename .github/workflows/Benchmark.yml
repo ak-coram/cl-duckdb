@@ -15,9 +15,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        lisp: [sbcl-bin, ccl-bin/1.13, ecl/26.5.5]
+        lisp: [sbcl-bin, ccl-bin/1.14, ecl/26.5.5]
         os: [ubuntu-latest]
-        duckdb: [2.0.0, nightly]
+        duckdb: [2.0.1, nightly]
     env:
       LISP: ${{ matrix.lisp }}
       DUCKDB_VERSION: ${{ matrix.duckdb }}
@@ -28,7 +28,7 @@ jobs:
         shell: bash
         run: |
           if [ "${DUCKDB_VERSION}" = 'nightly' ]; then
-            aria2c -o duckdb-shared-libs-linux-amd64.tar.gz "https://artifacts.duckdb.org/v2.0-cyanoptera/duckdb-shared-libs-linux-amd64.tar.gz"
+            aria2c -o duckdb-shared-libs-linux-amd64.tar.gz "https://artifacts.duckdb.org/main/duckdb-shared-libs-linux-amd64.tar.gz"
           else
             aria2c -o duckdb-shared-libs-linux-amd64.tar.gz "https://github.com/duckdb/duckdb/releases/download/v${DUCKDB_VERSION}/duckdb-shared-libs-linux-amd64.tar.gz"
           fi

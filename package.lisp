@@ -94,6 +94,8 @@
            #:duckdb-logical-map-fields
            #:get-result-type
            #:duckdb-appender-create
+           #:duckdb-appender-column-count
+           #:get-appender-column-types
            #:duckdb-appender-error
            #:duckdb-appender-flush
            #:duckdb-appender-close

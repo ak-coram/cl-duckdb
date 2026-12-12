@@ -58,8 +58,9 @@
                        :error-message (duckdb-api:get-message p-error-message)))))))))
 
 (defvar *threads*
-  #-ECL nil
-  #+ECL (progn #+bordeaux-threads t #-bordeaux-threads 1)
+  #-bordeaux-threads 1
+  #+(and bordeaux-threads ecl) t
+  #+(and bordeaux-threads (not ecl)) nil
   "Default value for the number of threads when opening a new database.
 
 NIL: DuckDB internal thread management is used. Use SQL pragmas to
@@ -68,7 +69,8 @@ adjust the defaults (e.g. PRAGMA threads=4).
 N (where N > 0): DuckDB internal thread management is turned off. When
 N is larger than one and the implementation supports threads, a thread
 pool of size N-1 is created and used for parallel query execution. The
-thread pool is shut down when the database is closed.
+thread pool is shut down when the database is closed. Lisp builds without
+thread support default to a single execution thread.
 
 T: See above, but the DuckDB defaults are used to determine N. This is
 used by default on ECL if it's built with support for threading.")
@@ -105,12 +107,13 @@ for THREADS."
           (handle database))
     (duckdb-api:duckdb-close p-database)))
 
-(defmacro with-open-database ((database-var &key path threads allow-unsigned-extensions) &body body)
+(defmacro with-open-database ((database-var &key path (threads nil threads-p)
+                                                 allow-unsigned-extensions) &body body)
   "Opens database for PATH, binds it to DATABASE-VAR.
 The database is closed after BODY is evaluated."
   `(let ((,database-var (open-database ,@(when path
                                            `(:path ,path))
-                                       ,@(when threads
+                                       ,@(when threads-p
                                            `(:threads ,threads))
                                        ,@(when allow-unsigned-extensions
                                            `(:allow-unsigned-extensions ,allow-unsigned-extensions)))))
@@ -200,27 +203,27 @@ The connection and the database are cleaned up after BODY is evaluated."
 
 (defun prepare (query &key (connection *connection*))
   (with-foreign-object (p-statement 'duckdb-api:duckdb-prepared-statement)
-    (with-foreign-string (p-query query)
-      (let* ((result (duckdb-api:duckdb-prepare (handle connection)
-                                                p-query
-                                                p-statement))
-             (statement (mem-ref p-statement
-                                 'duckdb-api:duckdb-prepared-statement)))
-        (if (eql result :duckdb-success)
-            (let* ((parameter-count (duckdb-api:duckdb-nparams statement))
-                   (parameter-types
-                     (loop :for i :from 1 :to parameter-count
-                           :collect (duckdb-api:duckdb-param-type statement i))))
-              (make-instance 'statement
-                             :connection connection
-                             :query query
-                             :handle statement
-                             :parameter-count parameter-count
-                             :parameter-types parameter-types))
-            (error 'duckdb-error
-                   :database (database connection)
-                   :error-message
-                   (duckdb-api:duckdb-prepare-error statement)))))))
+    (setf (mem-ref p-statement 'duckdb-api:duckdb-prepared-statement) (null-pointer))
+    (unwind-protect
+         (let* ((status (duckdb-api:duckdb-prepare (handle connection) query p-statement))
+                (statement (mem-ref p-statement 'duckdb-api:duckdb-prepared-statement)))
+           (unless (eql status :duckdb-success)
+             (error 'duckdb-error :database (database connection)
+                                  :error-message (duckdb-api:duckdb-prepare-error statement)))
+           (let ((count (duckdb-api:duckdb-nparams statement)))
+             (prog1 (make-instance 'statement
+                                   :connection connection
+                                   :query query
+                                   :handle statement
+                                   :parameter-count count
+                                   :parameter-types
+                                   (loop :for i :from 1 :to count
+                                         :collect (duckdb-api:duckdb-param-type statement i)))
+               ;; The Lisp statement now owns the native handle.
+               (setf (mem-ref p-statement 'duckdb-api:duckdb-prepared-statement)
+                     (null-pointer)))))
+      (unless (null-pointer-p (mem-ref p-statement 'duckdb-api:duckdb-prepared-statement))
+        (duckdb-api:duckdb-destroy-prepare p-statement)))))
 
 (defun destroy-statement (statement)
   (with-foreign-object (p-statement 'duckdb-api:duckdb-prepared-statement)
@@ -376,19 +379,23 @@ The results are passed to `aggregate-vectors'."))
   (make-array chunk-size :element-type (type-of sql-null-return-value)
                          :initial-element sql-null-return-value))
 
-(defmethod translate-vector ((type duckdb-api:duckdb-logical-list)
-                             sql-null-return-value vector chunk-size)
-  (let ((child (translate-vector
-                (duckdb-api:duckdb-logical-list-child type) sql-null-return-value
-                (duckdb-api:duckdb-list-vector-get-child vector)
-                (duckdb-api:duckdb-list-vector-get-size vector)))
-        (p-data (duckdb-api:duckdb-vector-get-data vector))
+(defun translate-list-entries (vector chunk-size sql-null-return-value element-at)
+  (let ((p-data (duckdb-api:duckdb-vector-get-data vector))
         (validity (duckdb-api:duckdb-vector-get-validity vector)))
     (do-specialized-vector (i chunk-size) (t sql-null-return-value validity)
       (destructuring-bind (offset length)
           (cffi:mem-aref p-data '(:struct duckdb-api::duckdb-list) i)
         (loop :for j :from offset :below (+ offset length)
-              :collect (aref child j))))))
+              :collect (funcall element-at j))))))
+
+(defmethod translate-vector ((type duckdb-api:duckdb-logical-list)
+                             sql-null-return-value vector chunk-size)
+  (let ((child (translate-vector
+                (duckdb-api:duckdb-logical-list-child type) sql-null-return-value
+                (duckdb-api:duckdb-list-vector-get-child vector)
+                (duckdb-api:duckdb-list-vector-get-size vector))))
+    (translate-list-entries vector chunk-size sql-null-return-value
+                            (lambda (j) (aref child j)))))
 
 (defmethod translate-vector ((type duckdb-api:duckdb-logical-struct)
                              sql-null-return-value vector chunk-size)
@@ -408,32 +415,35 @@ The results are passed to `aggregate-vectors'."))
 
 (defmethod translate-vector ((type duckdb-api:duckdb-logical-union)
                              sql-null-return-value vector chunk-size)
-  (map 'vector
-       (lambda (v) (if v (cdr (nth (cdar v) (cdr v))) sql-null-return-value))
-       (translate-vector (duckdb-api::make-duckdb-logical-struct
-                          :fields
-                          ;; add value selector tag to struct members
-                          (cons '("" . :duckdb-utinyint)
-                                (duckdb-api:duckdb-logical-union-fields type)))
-                         nil vector chunk-size)))
+  (let* ((tags (translate-vector :duckdb-utinyint nil
+                                 (duckdb-api:duckdb-struct-vector-get-child vector 0)
+                                 chunk-size))
+         (members
+           (coerce (loop :for index :from 1
+                         :for (nil . member-type) :in (duckdb-api:duckdb-logical-union-fields type)
+                         :collect (translate-vector member-type sql-null-return-value
+                                                    (duckdb-api:duckdb-struct-vector-get-child vector index)
+                                                    chunk-size))
+                   'vector))
+         (validity (duckdb-api:duckdb-vector-get-validity vector)))
+    (do-specialized-vector (i chunk-size) (t sql-null-return-value validity)
+      (let ((tag (aref tags i)))
+        (if tag (aref (aref members tag) i) sql-null-return-value)))))
 
 (defmethod translate-vector ((type duckdb-api:duckdb-logical-map)
                              sql-null-return-value vector chunk-size)
-  (let* ((child-types (duckdb-api:duckdb-logical-map-fields type))
-         (internal (translate-vector
-                    (duckdb-api::make-duckdb-logical-list
-                     :child
-                     (duckdb-api::make-duckdb-logical-struct
-                      :fields `((k . ,(car child-types))
-                                (v . ,(cadr child-types)))))
-                    nil vector chunk-size)))
-    (map 'vector
-         (lambda (v)
-           (if v (loop :for entry :in v
-                       :collect (cons (alexandria:assoc-value entry 'k)
-                                      (alexandria:assoc-value entry 'v)))
-               sql-null-return-value))
-         internal)))
+  ;; A MAP is stored as a LIST of key/value STRUCT entries.
+  (destructuring-bind (key-type value-type) (duckdb-api:duckdb-logical-map-fields type)
+    (let* ((entries (duckdb-api:duckdb-list-vector-get-child vector))
+           (entry-count (duckdb-api:duckdb-list-vector-get-size vector))
+           (keys (translate-vector key-type sql-null-return-value
+                                   (duckdb-api:duckdb-struct-vector-get-child entries 0)
+                                   entry-count))
+           (values (translate-vector value-type sql-null-return-value
+                                     (duckdb-api:duckdb-struct-vector-get-child entries 1)
+                                     entry-count)))
+      (translate-list-entries vector chunk-size sql-null-return-value
+                              (lambda (j) (cons (aref keys j) (aref values j)))))))
 
 (defmacro define-specialized-translate-vector (vector-type array-element-type)
   `(defmethod translate-vector
@@ -533,6 +543,7 @@ column into a single vector."))
     chunk-size))
 
 (defun translate-result (result &optional sql-null-return-value)
+  "Fetch and translate RESULT. The caller retains ownership, including on error."
   (let* ((p-result (handle result))
          (column-count (duckdb-api:duckdb-column-count p-result))
          (result-alist
@@ -548,7 +559,6 @@ column into a single vector."))
                             (alexandria:when-let
                                 (error-message (duckdb-api:duckdb-result-error
                                                 p-result))
-                              (destroy-result result)
                               (error 'duckdb-error
                                      :database (database (connection result))
                                      :statement (statement result)
@@ -576,9 +586,12 @@ column into a single vector."))
                      (parameter-count statement))))))
 
 (defun rational-to-string (x n)
-  (multiple-value-bind (i r) (truncate x)
-    (let ((s (format nil "~d.~d" i (truncate (* (abs r) (expt 10 n))))))
-      (string-right-trim '(#\0) s))))
+  (multiple-value-bind (whole remainder) (truncate (abs x))
+    (let ((sign (if (minusp x) "-" ""))
+          (fraction (truncate (* remainder (expt 10 n)))))
+      (if (zerop fraction)
+          (format nil "~a~d" sign whole)
+          (string-right-trim "0" (format nil "~a~d.~v,'0d" sign whole n fraction))))))
 
 (defmacro generate-parameter-binding-dispatch ()
   "Generates dispatch for parameter bindings.
@@ -638,13 +651,9 @@ binding a bit more concise. It is not intended for any other use."
             (:duckdb-ubigint (integer 0 18446744073709551615)
              (duckdb-api:duckdb-bind-uint64 statement-handle i value))
             ;; hugeint
-            (:duckdb-hugeint (integer
-                              -170141183460469231731687303715884105727
-                              170141183460469231731687303715884105727)
+            (:duckdb-hugeint (signed-byte 128)
              (duckdb-api:duckdb-bind-hugeint statement-handle i value))
-            (:duckdb-uhugeint (integer
-                               0
-                               340282366920938463463374607431768211455)
+            (:duckdb-uhugeint (unsigned-byte 128)
              (duckdb-api:duckdb-bind-uhugeint statement-handle i value))
             (:duckdb-date local-time:date
              (duckdb-api:duckdb-bind-date statement-handle i value))
@@ -839,58 +848,55 @@ available. See FORMAT-QUERY for more generic usage."
             (replace-substring double-quote escaped-double-quote s)
             double-quote)))
 
-(defun get-column-types (connection table)
-  "Try to automatically determine the column types for appending to a table"
-  (labels ((wrap-parens (s) (concat " (" s ") ")))
-    (let* ((table-id (quote-identifier table))
-           (columns (map 'list #'identity
-                         (get-result (query (concat "DESCRIBE " table-id)
-                                            nil :connection connection)
-                                     'column-name)))
-           (column-ids (join ", " (mapcar #'quote-identifier columns)))
-           (params (join ", " (make-list (length columns)
-                                         :initial-element "?")))
-           (query (concat "INSERT INTO " table-id (wrap-parens column-ids)
-                          "VALUES " (wrap-parens params))))
-      (with-statement (statement query :connection connection)
-        (parameter-types statement)))))
-
 (defun create-appender (table &key schema (connection *connection*) types)
   (with-foreign-object (p-appender 'duckdb-api:duckdb-appender)
-    (let ((p-schema (if schema (foreign-string-alloc schema)
-                        (null-pointer))))
+    (setf (mem-ref p-appender 'duckdb-api:duckdb-appender) (null-pointer))
+    (let ((transferred nil))
       (unwind-protect
-           (with-foreign-string (p-table table)
-             (let* ((result (duckdb-api:duckdb-appender-create (handle connection)
-                                                               p-schema
-                                                               p-table
-                                                               p-appender))
-                    (appender (mem-ref p-appender 'duckdb-api:duckdb-appender)))
-               (if (eql result :duckdb-success)
-                   (let ((column-types (or types (get-column-types connection
-                                                                   table))))
-                     (make-instance 'appender
-                                    :connection connection
-                                    :schema schema
-                                    :table table
-                                    :column-count (length column-types)
-                                    :types column-types
-                                    :handle appender))
-                   (let ((error-message (duckdb-api:duckdb-appender-error appender)))
-                     (duckdb-api:duckdb-appender-destroy p-appender)
-                     (error 'duckdb-error
-                            :database (database connection)
-                            :error-message error-message)))))
-        (unless (null-pointer-p p-schema)
-          (foreign-string-free p-schema))))))
+           (let* ((status (duckdb-api:duckdb-appender-create
+                           (handle connection) (or schema (null-pointer)) table p-appender))
+                  (handle (mem-ref p-appender 'duckdb-api:duckdb-appender)))
+             (unless (eq status :duckdb-success)
+               (error 'duckdb-error :database (database connection)
+                      :error-message (or (unless (null-pointer-p handle)
+                                           (duckdb-api:duckdb-appender-error handle))
+                                         "Failed to create appender.")))
+             (let ((column-count (duckdb-api:duckdb-appender-column-count handle)))
+               (when (and types (/= (length types) column-count))
+                 (error 'duckdb-error :database (database connection)
+                        :error-message (format nil "Supplied ~D appender type~:P for ~D column~:P."
+                                               (length types) column-count)))
+               (multiple-value-prog1
+                   (make-instance 'appender
+                                  :connection connection :schema schema :table table
+                                  :column-count column-count
+                                  :types (or types (duckdb-api:get-appender-column-types
+                                                    handle column-count))
+                                  :handle handle)
+                 (setf transferred t))))
+        (unless (or transferred
+                    (null-pointer-p (mem-ref p-appender 'duckdb-api:duckdb-appender)))
+          (duckdb-api:duckdb-appender-destroy p-appender))))))
 
-(defun destroy-appender (appender)
-  (with-foreign-object (p-appender 'duckdb-api:duckdb-appender)
-    (setf (mem-ref p-appender 'duckdb-api:duckdb-appender)
-          (handle appender))
-    ;; Destroying an appender flushes buffered rows through DuckDB's numeric code.
-    (with-all-float-traps-masked
-      (duckdb-api:duckdb-appender-destroy p-appender))))
+(defun check-appender-status (appender status)
+  ;; Struct-by-value FFI calls return the underlying integer state.
+  (unless (or (eq status :duckdb-success) (eql status 0))
+    (error 'duckdb-error :database (database (connection appender)) :appender appender
+           :error-message (or (duckdb-api:duckdb-appender-error (handle appender))
+                              "DuckDB appender operation failed."))))
+
+(defun destroy-appender (appender &key (check-close t))
+  (unless (null-pointer-p (handle appender))
+    (with-foreign-object (p-appender 'duckdb-api:duckdb-appender)
+      (setf (mem-ref p-appender 'duckdb-api:duckdb-appender) (handle appender))
+      (with-all-float-traps-masked
+        (unwind-protect
+             ;; Close while the native error message is still available.
+             (when check-close
+               (check-appender-status appender
+                                      (duckdb-api:duckdb-appender-close (handle appender))))
+          (duckdb-api:duckdb-appender-destroy p-appender)
+          (setf (handle appender) (null-pointer)))))))
 
 (defmacro with-appender
     ((appender-var table &key schema connection types)
@@ -962,23 +968,28 @@ intentionally."
                               ,append-form))))))
 
 (defun append-row (appender values)
-  (let ((error-message "Failed appending ~d value~:p to table with ~d column~:p."))
-    ;; Full buffers can also flush while a row is appended.
-    (with-all-float-traps-masked
-      (loop :with handle := (handle appender)
-            :for i :from 0
-            :for duckdb-type :in (types appender)
-            :for value :in values
-            :do (generate-append-value-dispatch)
-            :finally (if (eql (column-count appender) i)
-                         (duckdb-api:duckdb-appender-end-row handle)
-                         (error 'duckdb-error
-                                :database (database (connection appender))
-                                :appender appender
-                                :error-message
-                                (format nil error-message
-                                        i
-                                        (column-count appender))))))))
+  (let ((value-count (length values))
+        (column-count (column-count appender))
+        (handle (handle appender)))
+    (when (null-pointer-p handle)
+      (error 'duckdb-error :database (database (connection appender)) :appender appender
+             :error-message "Appender is closed."))
+    (unless (= value-count column-count)
+      (error 'duckdb-error :database (database (connection appender)) :appender appender
+             :error-message
+             (format nil "Failed appending ~D value~:P to table with ~D column~:P."
+                     value-count column-count)))
+    ;; A conversion or native failure can leave a prefix of this row in the appender.
+    (let ((completed nil))
+      (unwind-protect
+           (with-all-float-traps-masked
+             (loop :for duckdb-type :in (types appender)
+                   :for value :in values
+                   :do (check-appender-status appender (generate-append-value-dispatch)))
+             (check-appender-status appender (duckdb-api:duckdb-appender-end-row handle))
+             (setf completed t))
+        (unless completed (destroy-appender appender :check-close nil)))))
+  nil)
 
 (defmacro with-static-table ((table-name columns) &body body)
   (alexandria:with-gensyms (table-id)

@@ -228,11 +228,11 @@
                           "FROM (SELECT current_time::time AS time) AS t")
       nil
       (d hour minute microsecond)
-    (local-time-duration:duration=
-     (local-time-duration:duration :hour hour
-                                   :minute minute
-                                   :nsec (* microsecond 1000))
-     d)))
+    (is (local-time-duration:duration=
+         (local-time-duration:duration :hour hour
+                                       :minute minute
+                                       :nsec (* microsecond 1000))
+         d))))
 
 (test query-enum
   (ddb:with-transient-connection
@@ -253,8 +253,8 @@
                                "UNION ALL SELECT {'x': 4, 'y': 5, 'z': 6} AS value")
                    nil)))
       (is (equalp '(("x" . 1) ("y" . 2) ("z" . 3))
-                  (ddb:get-result result 'value 0))
-          (equalp '(("x" . 4) ("y" . 5) ("z" . 6))
+                  (ddb:get-result result 'value 0)))
+      (is (equalp '(("x" . 4) ("y" . 5) ("z" . 6))
                   (ddb:get-result result 'value 1))))))
 
 (test query-nested-struct
@@ -281,8 +281,8 @@
                                "UNION ALL SELECT map([4, 5], ['d', 'e']) AS value")
                    nil)))
       (is (equalp '((1 . "a") (2 . "b") (3 . "c"))
-                  (ddb:get-result result 'value 0))
-          (equalp '((4 . "e") (5 . "d"))
+                  (ddb:get-result result 'value 0)))
+      (is (equalp '((4 . "d") (5 . "e"))
                   (ddb:get-result result 'value 1))))))
 
 (test query-nested
@@ -316,6 +316,8 @@
       (is (equalp #*00000000000000000 (ddb:get-result result 'e 0))))))
 
 (test query-interrupted
+  #-bordeaux-threads (skip "Interrupting an executing query requires a second Lisp thread.")
+  #+bordeaux-threads
   (ddb:with-transient-connection
     (let ((current-thread (bt:current-thread)))
       (bt:make-thread (lambda () (sleep 1)
@@ -450,7 +452,7 @@
   (let ((d (local-time-duration:duration
             :week 1 :day 1 :hour 1 :minute 1 :sec 1 :nsec 1000)))
     (test-query "SELECT ?::time AS time" (d) (time)
-      (local-time-duration:duration= time d))))
+      (is (local-time-duration:duration= time d)))))
 
 (test bind-enum
   (ddb:with-transient-connection
@@ -466,9 +468,11 @@
          (ddb:with-appender (,appender "test")
            (loop :for ,value :in ,values
                  :do (ddb:append-row ,appender (list ,value))))
-         (let* ((,results (ddb:query "SELECT x FROM test" nil
-                                     :sql-null-return-value nil)))
-           (loop :for ,x :across (ddb:get-result ,results 'x)
+         (let ((,results (ddb:get-result
+                          (ddb:query "SELECT x FROM test" nil :sql-null-return-value nil)
+                          'x)))
+           (is (= (length ,values) (length ,results)))
+           (loop :for ,x :across ,results
                  :for ,y :in ,values
                  :do (let ((,x (if ,convert (funcall ,convert ,x) ,x))
                            (,y (if ,convert (funcall ,convert ,y) ,y)))

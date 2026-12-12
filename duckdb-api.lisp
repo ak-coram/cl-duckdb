@@ -71,10 +71,9 @@
 
 (defmethod translate-into-foreign-memory
     (value (type duckdb-hugeint-type) ptr)
-  (let ((multiplier (if (minusp value) -1 1)))
-    (with-foreign-slots ((lower upper) ptr (:struct duckdb-hugeint))
-      (setf lower (ldb (byte 64 0) value)
-            upper (* multiplier (ldb (byte 64 64) value))))))
+  (with-foreign-slots ((lower upper) ptr (:struct duckdb-hugeint))
+    (setf lower (ldb (byte 64 0) value)
+          upper (ash value -64))))
 
 (defcstruct (duckdb-uhugeint :class duckdb-uhugeint-type)
   (lower :uint64)
@@ -574,7 +573,7 @@
 (defcfun duckdb-prepare duckdb-state
   (connection duckdb-connection)
   (query :string)
-  (out-prepared-statement duckdb-prepared-statement))
+  (out-prepared-statement (:pointer duckdb-prepared-statement)))
 
 (defcfun duckdb-destroy-prepare :void
   (prepared-statement (:pointer duckdb-prepared-statement)))
@@ -712,7 +711,19 @@
   (connection duckdb-connection)
   (schema :string)
   (table :string)
-  (out-appender duckdb-appender))
+  (out-appender (:pointer duckdb-appender)))
+
+(defcfun duckdb-appender-column-count idx
+  (appender duckdb-appender))
+
+(defcfun duckdb-appender-column-type duckdb-logical-type
+  (appender duckdb-appender)
+  (column-index idx))
+
+(defun get-appender-column-types (appender column-count)
+  (loop :for i :below column-count
+        :collect (with-logical-type (type (duckdb-appender-column-type appender i))
+                   (duckdb-get-type-id type))))
 
 (defcfun duckdb-appender-error :string
   (appender duckdb-appender))
@@ -788,23 +799,24 @@
   (appender duckdb-appender)
   (val :int64))
 
-(defcfun duckdb-append-hugeint :void ; TODO: duckdb-state doesn't work
+;; Use the primitive state representation for libffi calls with struct arguments.
+(defcfun duckdb-append-hugeint :int
   (appender duckdb-appender)
   (val (:struct duckdb-hugeint)))
 
-(defcfun duckdb-append-uhugeint :void
+(defcfun duckdb-append-uhugeint :int
   (appender duckdb-appender)
   (val (:struct duckdb-uhugeint)))
 
-(defcfun duckdb-append-date :void
+(defcfun duckdb-append-date :int
   (appender duckdb-appender)
   (val (:struct duckdb-date)))
 
-(defcfun duckdb-append-timestamp :void
+(defcfun duckdb-append-timestamp :int
   (appender duckdb-appender)
   (val (:struct duckdb-timestamp)))
 
-(defcfun duckdb-append-time :void
+(defcfun duckdb-append-time :int
   (appender duckdb-appender)
   (val (:struct duckdb-time)))
 
@@ -855,7 +867,7 @@
   (vector duckdb-vector)
   (index idx))
 
-(defcfun duckdb-get-varchar :string
+(defcfun duckdb-get-varchar (:pointer :char)
   (value duckdb-value))
 
 (defcfun duckdb-create-varchar duckdb-value
@@ -936,10 +948,10 @@
   (info duckdb-bind-info))
 
 (defcfun duckdb-init-get-bind-data (:pointer :void)
-  (info duckdb-bind-info))
+  (info duckdb-init-info))
 
-(defcfun duckdb-init-set-init-data (:pointer :void)
-  (info duckdb-bind-info)
+(defcfun duckdb-init-set-init-data :void
+  (info duckdb-init-info)
   (init-data (:pointer :void))
   (destroy :pointer))
 
@@ -955,7 +967,7 @@
   (max-threads idx))
 
 (defcfun duckdb-init-set-error :void
-  (info duckdb-bind-info)
+  (info duckdb-init-info)
   (error :string))
 
 (defcfun duckdb-function-get-extra-info (:pointer :void)
@@ -1075,6 +1087,9 @@
    (worker-threads :initarg :worker-threads :accessor worker-threads)))
 
 (defun start-worker-pool (database n)
+  #-bordeaux-threads (declare (ignore database n))
+  #-bordeaux-threads (error "A DuckDB worker pool requires Lisp thread support.")
+  #+bordeaux-threads
   (let* ((task-state (duckdb-create-task-state database))
          (worker-threads
            (loop :for i :below n
@@ -1090,6 +1105,8 @@
 
 (defun stop-worker-pool (pool)
   (when pool
+    #-bordeaux-threads (error "A DuckDB worker pool requires Lisp thread support.")
+    #+bordeaux-threads
     (let ((task-state (task-state pool))
           (worker-threads (worker-threads pool)))
       (duckdb-finish-execution task-state)

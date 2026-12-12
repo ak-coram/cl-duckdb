@@ -10,6 +10,12 @@ automatically inferring column types in static tables.")
 
 (defvar *static-table-bindings* nil)
 (defvar *static-tablespace* (make-hash-table :test 'equal))
+#+bordeaux-threads
+(defvar *static-tablespace-lock* (bt:make-lock "DuckDB static tables"))
+
+(defmacro with-static-tablespace-lock (&body body)
+  #+bordeaux-threads `(bt:with-lock-held (*static-tablespace-lock*) ,@body)
+  #-bordeaux-threads `(progn ,@body))
 
 (defclass static-column ()
   ((name :initarg :name :accessor static-column-name)
@@ -20,29 +26,37 @@ automatically inferring column types in static tables.")
    (is-specialized :initarg :is-specialized :accessor static-column-specialized-p)))
 
 (defun get-global-table-columns (table-name)
-  (gethash table-name *global-static-tablespace*))
+  (with-static-tablespace-lock
+    (gethash table-name *global-static-tablespace*)))
 
 (defun add-global-table-reference (table-name columns)
-  (setf (gethash table-name *global-static-tablespace*)
-        columns))
+  (with-static-tablespace-lock
+    (setf (gethash table-name *global-static-tablespace*) columns)))
 
 (defun clear-global-table-reference (table-name)
-  (remhash table-name *global-static-tablespace*))
+  (with-static-tablespace-lock
+    (remhash table-name *global-static-tablespace*)))
 
 (defun clear-global-table-references ()
-  (clrhash *global-static-tablespace*))
+  (with-static-tablespace-lock
+    (clrhash *global-static-tablespace*)))
+
+(defun set-table-reference (table-id value)
+  (with-static-tablespace-lock
+    (setf (gethash table-id *static-tablespace*) value)))
 
 (defun add-table-reference (columns)
   (let ((table-id (fuuid:to-string (fuuid:make-v4))))
-    (setf (gethash table-id *static-tablespace*)
-          columns)
+    (set-table-reference table-id columns)
     table-id))
 
 (defun clear-table-reference (table-id)
-  (remhash table-id *static-tablespace*))
+  (with-static-tablespace-lock
+    (remhash table-id *static-tablespace*)))
 
-(defun get-table-columns (table-id)
-  (gethash table-id *static-tablespace*))
+(defun get-table-reference (table-id)
+  (with-static-tablespace-lock
+    (gethash table-id *static-tablespace*)))
 
 (defun get-table-id (name)
   (alexandria:assoc-value *static-table-bindings* name :test #'string=))
@@ -68,7 +82,13 @@ automatically inferring column types in static tables.")
                             unspecialized-type
                             type)
     `(let ((,specialized-type (typecase ,vector
-                                ,@(static-table-column-types))))
+                                ;; An unsupported element type can upgrade to T
+                                ;; and make its clause match every simple vector.
+                                ,@(loop :for clause :in (static-table-column-types)
+                                        :for element-type := (second (first clause))
+                                        :when (subtypep (upgraded-array-element-type element-type)
+                                                        element-type)
+                                          :collect clause))))
        (if ,specialized-type
            (values ,specialized-type t)
            (let* ((,type (type-of ,vector))
@@ -104,59 +124,60 @@ automatically inferring column types in static tables.")
                    (vector (make-static-column name column nil))
                    (list (apply #'make-static-column (cons name column))))))
 
-(defcstruct static-table-bind-data-struct
-  (table-name :string)
-  (table-uuid :string)
-  (table-is-global :bool))
-
-(defcallback free-ptr :void ((ptr :pointer))
+(defun release-table-data (ptr)
+  (clear-table-reference (pointer-address ptr))
   (foreign-free ptr))
+
+(defcallback free-table-data :void ((ptr :pointer))
+  (release-table-data ptr))
+
+(defun install-table-data (info setter data)
+  (let ((ptr (foreign-alloc :uint8)))
+    (unwind-protect
+         (progn
+           (set-table-reference (pointer-address ptr) data)
+           (funcall setter info ptr (callback free-table-data))
+           (setf ptr nil))
+      (when ptr (release-table-data ptr)))))
 
 (defcallback static-table-bind :void ((info duckdb-bind-info))
   (handler-case
-      (let* ((bind-data (foreign-alloc '(:struct static-table-bind-data-struct))))
-        (with-duckdb-value (table-name-param (duckdb-bind-get-parameter info 0))
-          (let* ((name (duckdb-get-varchar table-name-param))
-                 ;; Bind should run on the calling thread, so we
-                 ;; should be able to retrieve the UUID for the table
-                 ;; from the dynamic binding. This id is then used in
-                 ;; init & the function stages to load table data from
-                 ;; a global hash-table.
+      (with-duckdb-value (table-name-param (duckdb-bind-get-parameter info 0))
+        (with-free (p-name (duckdb-get-varchar table-name-param))
+          (when (null-pointer-p p-name)
+            (error "Expected a static table name."))
+          (let* ((name (foreign-string-to-lisp p-name))
                  (table-id (get-table-id name))
-                 (global-table-columns (get-global-table-columns name)))
-            (unless (or table-id global-table-columns)
-              (error (format nil "table ~s is undefined" name)))
-            (loop :for column :in (if table-id
-                                      (get-table-columns table-id)
-                                      global-table-columns)
+                 (columns (if table-id (get-table-reference table-id)
+                              (get-global-table-columns name))))
+            (unless columns
+              (error "Table ~S is undefined." name))
+            (loop :for column :in columns
                   :for column-name := (static-column-name column)
                   :for duckdb-type := (static-column-type column)
                   :do (with-logical-type (type (duckdb-create-logical-type duckdb-type))
                         (duckdb-bind-add-result-column info column-name type)))
-            (with-foreign-slots ((table-name table-uuid table-is-global) bind-data
-                                 (:struct static-table-bind-data-struct))
-              (if table-id
-                  (setf table-name name
-                        table-uuid table-id
-                        table-is-global nil)
-                  (setf table-name name
-                        table-is-global t)))))
-        (duckdb-bind-set-bind-data info bind-data (callback free-ptr)))
+            ;; The address identifies this binding until DuckDB destroys it.
+            ;; This keeps the declared columns available to execution threads
+            ;; even after their Lisp table name is rebound or leaves scope.
+            (install-table-data info #'duckdb-bind-set-bind-data columns))))
     (error (c)
       (duckdb-bind-set-error info
                              (format nil "static_table bind - ~a" c)))))
 
-(defcstruct static-table-init-data-struct
-  (index :int64))
+(defstruct static-table-scan
+  columns
+  ;; Each entry holds the original vector or the unconsumed list for this scan.
+  values
+  (index 0))
 
-(defcallback static-table-init :void ((info duckdb-bind-info))
+(defcallback static-table-init :void ((info duckdb-init-info))
   (handler-case
-      (let ((init-data (foreign-alloc '(:struct static-table-init-data-struct))))
-        (setf (foreign-slot-value init-data
-                                  '(:struct static-table-init-data-struct)
-                                  'index)
-              0)
-        (duckdb-init-set-init-data info init-data (callback free-ptr)))
+      (let* ((bind-data (duckdb-init-get-bind-data info))
+             (columns (get-table-reference (pointer-address bind-data))))
+        (install-table-data info #'duckdb-init-set-init-data
+                            (make-static-table-scan
+                             :columns columns :values (mapcar #'static-column-values columns))))
     (error (c)
       (duckdb-init-set-error info
                              (format nil "static_table init - ~a" c)))))
@@ -199,11 +220,12 @@ automatically inferring column types in static tables.")
                    := (progn
                         (duckdb-vector-ensure-validity-writable vector)
                         (duckdb-vector-get-validity vector))
+                 ,@(unless is-vector '(:with tail := values))
                  :for i fixnum :below vector-size
                  ,@(if is-vector
                        '(:for offset fixnum :from index :below data-length
                          :for v := (aref values offset))
-                       '(:for v :in (nthcdr index values)))
+                       '(:for v := (car tail)))
                  :for is-null := (or (and ,(not is-boolean)
                                           (null v))
                                      (eql v :null))
@@ -212,6 +234,7 @@ automatically inferring column types in static tables.")
                    := (if (zerop validity-bit-index)
                           #xffffffffffffffff
                           validity-value)
+                 ,@(unless is-vector '(:while tail :do (setf tail (cdr tail))))
                  :if is-null
                    ;; set as invalid
                    :do (setf (ldb (byte 1 validity-bit-index)
@@ -243,37 +266,35 @@ automatically inferring column types in static tables.")
                              validity-value)
                  :finally
                     (progn
-                      (setf (mem-aref validity-ptr :uint64 (floor i 64))
-                            validity-value)
+                      ,@(unless is-vector '((setf (car cursor) tail)))
+                      (unless (zerop (mod i 64))
+                        (setf (mem-aref validity-ptr :uint64 (floor i 64))
+                              validity-value))
                       (return i)))))))
 
 (defcallback static-table-function :void ((info duckdb-bind-info)
                                           (output duckdb-data-chunk))
   (handler-case
       (let* ((vector-size (duckdb-vector-size))
-             (bind-data (duckdb-function-get-bind-data info))
-             (init-data (duckdb-function-get-init-data info)))
-        (with-foreign-slots ((table-name table-uuid table-is-global) bind-data
-                             (:struct static-table-bind-data-struct))
-          (with-foreign-slots ((index) init-data (:struct static-table-init-data-struct))
-            (let ((n (loop :for column :in (if table-is-global
-                                               (get-global-table-columns table-name)
-                                               (get-table-columns table-uuid))
-                           :for values := (static-column-values column)
-                           :for column-index :from 0
-                           :for duckdb-type := (static-column-type column)
-                           :for ffi-type := (get-ffi-type duckdb-type)
-                           :for vector := (duckdb-data-chunk-get-vector output column-index)
-                           :for data-length := (static-column-value-count column)
-                           :for data-ptr := (duckdb-vector-get-data vector)
-                           :for is-specialized := (static-column-specialized-p column)
-                           :maximize (if is-specialized
-                                         (copy-static-specialized-vector)
-                                         (if (vectorp values)
-                                             (copy-static-values t)
-                                             (copy-static-values nil))))))
-              (setf index (+ n index))
-              (duckdb-data-chunk-set-size output n)))))
+             (init-data (duckdb-function-get-init-data info))
+             (scan (get-table-reference (pointer-address init-data)))
+             (index (static-table-scan-index scan))
+             (n (loop :for column :in (static-table-scan-columns scan)
+                      :for cursor :on (static-table-scan-values scan)
+                      :for values := (car cursor)
+                      :for column-index :from 0
+                      :for duckdb-type := (static-column-type column)
+                      :for vector := (duckdb-data-chunk-get-vector output column-index)
+                      :for data-length := (static-column-value-count column)
+                      :for data-ptr := (duckdb-vector-get-data vector)
+                      :for is-specialized := (static-column-specialized-p column)
+                      :maximize (if is-specialized
+                                    (copy-static-specialized-vector)
+                                    (if (vectorp values)
+                                        (copy-static-values t)
+                                        (copy-static-values nil))))))
+        (incf (static-table-scan-index scan) n)
+        (duckdb-data-chunk-set-size output n))
     (error (c)
       (duckdb-function-set-error info
                                  (format nil "static_table function - ~a" c)))))
